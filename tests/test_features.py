@@ -585,3 +585,60 @@ class EntitySmokeTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IdMigrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_migration_keeps_old_entity_and_drops_duplicate(self):
+        try:
+            from homeassistant.core import HomeAssistant
+            from homeassistant.helpers import device_registry as dr
+            from homeassistant.helpers import entity_registry as er
+        except ImportError:
+            self.skipTest("Home Assistant is not installed")
+        spec = importlib.util.spec_from_file_location(
+            "custom_components.ae200._setup", PACKAGE / "__init__.py"
+        )
+        init = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = init
+        spec.loader.exec_module(init)
+        hass = HomeAssistant("/tmp")
+        registry = er.EntityRegistry(hass)
+        await registry.async_load()
+        hass.data[er.DATA_REGISTRY] = registry
+        entry = mock.MagicMock()
+        entry.entry_id = "entryid"
+        entry.data = {}
+
+        old = registry.async_get_or_create(
+            "climate", "ae200", "entryid_group_1_climate",
+            config_entry=None, suggested_object_id="office",
+        )
+        dup = registry.async_get_or_create(
+            "climate", "ae200", "SERIAL-001_group_1_climate",
+            config_entry=None, suggested_object_id="office_2",
+        )
+        other = registry.async_get_or_create(
+            "climate", "ae200", "entryid_group_2_climate", config_entry=None,
+        )
+        with mock.patch.object(
+            er, "async_entries_for_config_entry",
+            return_value=[old, other],
+        ), mock.patch.object(
+            dr, "async_entries_for_config_entry", return_value=[]
+        ), mock.patch.object(dr, "async_get", return_value=mock.MagicMock()):
+            await init._async_migrate_ids(hass, entry, "entryid", "SERIAL-001")
+
+        self.assertEqual(
+            registry.async_get(old.entity_id).unique_id, "SERIAL-001_group_1_climate"
+        )
+        self.assertEqual(old.entity_id, "climate.office")
+        self.assertIsNone(registry.async_get(dup.entity_id))
+        self.assertEqual(
+            registry.async_get(other.entity_id).unique_id, "SERIAL-001_group_2_climate"
+        )
+        # Running again changes nothing.
+        with mock.patch.object(
+            er, "async_entries_for_config_entry", return_value=[]
+        ), mock.patch.object(dr, "async_entries_for_config_entry", return_value=[]), \
+             mock.patch.object(dr, "async_get", return_value=mock.MagicMock()):
+            await init._async_migrate_ids(hass, entry, "entryid", "SERIAL-001")

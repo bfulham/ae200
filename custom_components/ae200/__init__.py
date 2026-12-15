@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
@@ -17,10 +19,15 @@ from .const import (
     DEFAULT_NAME,
     DEFAULT_TIMEOUT,
     DOMAIN,
-    MANUFACTURER,
 )
 from .coordinator import AE200Coordinator
+from .entity import controller_device_info
 from .protocol import AE200Client
+
+LOGGER = logging.getLogger(__name__)
+
+# Entities that were always blank on real hardware and are no longer created.
+REMOVED_ENTITY_KEYS = ("humidity", "outdoor_temperature", "occupancy")
 
 
 @dataclass(slots=True)
@@ -70,13 +77,37 @@ async def async_setup_entry(
         coordinator=coordinator,
     )
 
+    # Key everything by the controller serial so a removed and re-added entry
+    # lines up with the same IDs. Done before the update listener is attached
+    # so storing the serial does not trigger a reload.
+    serial = coordinator.system_info.serial if coordinator.system_info else None
+    if serial and not entry.data.get("serial"):
+        old_prefix = entry.entry_id
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, "serial": serial}
+        )
+        _async_migrate_ids(hass, entry, old_prefix, serial)
+    elif not serial and not entry.data.get("serial"):
+        LOGGER.warning(
+            "AE-200 %s did not report a serial number; entity IDs stay tied "
+            "to the config entry until it does",
+            entry.data[CONF_HOST],
+        )
+    _async_remove_obsolete_entities(hass, entry)
+
     controller_name = entry.data.get(CONF_NAME, entry.title or DEFAULT_NAME)
+    device_info = controller_device_info(
+        coordinator, coordinator.uid, controller_name
+    )
     dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, entry.entry_id)},
+        identifiers=device_info["identifiers"],
         name=controller_name,
-        manufacturer=MANUFACTURER,
-        model=CONTROLLER_MODEL,
+        manufacturer=device_info["manufacturer"],
+        model=device_info["model"],
+        sw_version=device_info.get("sw_version"),
+        serial_number=device_info.get("serial_number"),
+        configuration_url=device_info.get("configuration_url"),
     )
 
     entry.async_on_unload(
@@ -86,6 +117,7 @@ async def async_setup_entry(
         entry,
         PLATFORMS,
     )
+    coordinator.async_start_listener()
     return True
 
 
@@ -95,10 +127,68 @@ async def async_unload_entry(
 ) -> bool:
     """Unload an AE-200 config entry."""
 
-    return await hass.config_entries.async_unload_platforms(
+    unloaded = await hass.config_entries.async_unload_platforms(
         entry,
         PLATFORMS,
     )
+    if unloaded:
+        await entry.runtime_data.coordinator.async_stop_listener()
+    return unloaded
+
+
+@callback
+def _async_migrate_ids(
+    hass: HomeAssistant,
+    entry: AE200ConfigEntry,
+    old: str,
+    new: str,
+) -> None:
+    """Re-key unique IDs and device identifiers from entry ID to serial."""
+
+    @callback
+    def _migrate(entity: er.RegistryEntry) -> dict[str, str] | None:
+        if entity.unique_id.startswith(f"{old}_"):
+            return {"new_unique_id": f"{new}_{entity.unique_id[len(old) + 1:]}"}
+        return None
+
+    try:
+        er.async_migrate_entries(hass, entry.entry_id, _migrate)
+        device_registry = dr.async_get(hass)
+        for device in dr.async_entries_for_config_entry(
+            device_registry, entry.entry_id
+        ):
+            identifiers = set()
+            changed = False
+            for domain, identifier in device.identifiers:
+                if domain == DOMAIN and (
+                    identifier == old or identifier.startswith(f"{old}_")
+                ):
+                    identifiers.add((domain, new + identifier[len(old):]))
+                    changed = True
+                else:
+                    identifiers.add((domain, identifier))
+            if changed:
+                device_registry.async_update_device(
+                    device.id, new_identifiers=identifiers
+                )
+    except ValueError as exc:
+        LOGGER.warning("Could not migrate AE-200 IDs to the serial number: %s", exc)
+
+
+@callback
+def _async_remove_obsolete_entities(
+    hass: HomeAssistant,
+    entry: AE200ConfigEntry,
+) -> None:
+    """Drop entities for attributes that are always blank."""
+
+    registry = er.async_get(hass)
+    for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if any(
+            "_group_" in entity.unique_id and entity.unique_id.endswith(f"_{key}")
+            for key in REMOVED_ENTITY_KEYS
+        ):
+            registry.async_remove(entity.entity_id)
 
 
 async def _async_reload_entry(

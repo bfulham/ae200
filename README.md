@@ -16,7 +16,7 @@ reading back only the selected group.
 
 ## Highlights
 
-- Local polling through the controller's `/b_xmlproc/` WebSocket endpoint
+- Local push and polling through the controller's `/b_xmlproc/` WebSocket endpoint: a persistent connection receives changed values as the controller pushes them, and a slow full poll is the backstop
 - UI configuration and reconfiguration
 - One Home Assistant device and climate entity per AE-200 group
 - Batched polling for all groups
@@ -161,7 +161,7 @@ brief WebSocket failure:
 
 | Option | Default |
 |---|---:|
-| Polling interval | 30 seconds |
+| Polling interval (backstop; changes arrive by push) | 60 seconds |
 | Connection timeout | 10 seconds |
 | Retries after a failed poll | 2 |
 | Initial retry delay | 0.75 seconds |

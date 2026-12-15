@@ -11,10 +11,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import (
-    PERCENTAGE,
-    UnitOfTemperature,
-)
+from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -22,10 +19,8 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .const import (
     ATTR_AIR_DIRECTION,
     ATTR_FAN_SPEED,
-    ATTR_INLET_HUMIDITY,
     ATTR_INLET_TEMP,
     ATTR_MODE,
-    ATTR_OUTDOOR_TEMP,
     ATTR_SET_TEMP,
     CONF_NAME,
     DEFAULT_NAME,
@@ -62,30 +57,6 @@ GROUP_SENSORS = (
         value_fn=lambda status: as_float(status.get(ATTR_SET_TEMP)),
         device_class=SensorDeviceClass.TEMPERATURE,
         unit=UnitOfTemperature.CELSIUS,
-        enabled_default=False,
-    ),
-    GroupSensorDescription(
-        key="humidity",
-        name="Inlet humidity",
-        value_fn=lambda status: (
-            value
-            if (value := as_float(status.get(ATTR_INLET_HUMIDITY)))
-            is not None
-            and value > 0
-            else None
-        ),
-        device_class=SensorDeviceClass.HUMIDITY,
-        unit=PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-        enabled_default=False,
-    ),
-    GroupSensorDescription(
-        key="outdoor_temperature",
-        name="Outdoor temperature",
-        value_fn=lambda status: as_float(status.get(ATTR_OUTDOOR_TEMP)),
-        device_class=SensorDeviceClass.TEMPERATURE,
-        unit=UnitOfTemperature.CELSIUS,
-        state_class=SensorStateClass.MEASUREMENT,
         enabled_default=False,
     ),
     GroupSensorDescription(
@@ -138,13 +109,19 @@ async def async_setup_entry(
         controller_entities.append(
             AE200ControllerCountSensor(
                 coordinator,
-                entry.entry_id,
+                coordinator.uid,
                 controller_name,
                 key,
                 name,
                 icon,
             )
         )
+    controller_entities.append(
+        AE200ActiveAlarmSensor(coordinator, coordinator.uid, controller_name)
+    )
+    controller_entities.append(
+        AE200LastAlarmSensor(coordinator, coordinator.uid, controller_name)
+    )
     async_add_entities(controller_entities)
 
     @callback
@@ -157,7 +134,7 @@ async def async_setup_entry(
             entities.extend(
                 AE200GroupSensor(
                     coordinator,
-                    entry.entry_id,
+                    coordinator.uid,
                     group,
                     description,
                 )
@@ -250,3 +227,56 @@ class AE200ControllerCountSensor(
         if self.key == "stale_group_count":
             return data.stale_group_count
         return 0
+
+
+def _alarm_dict(alarm) -> dict[str, str | None]:
+    return {**alarm.attributes, "description": alarm.text}
+
+
+class AE200ActiveAlarmSensor(AE200ControllerEntity, SensorEntity):
+    """Number of alarms currently active on the controller."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:alert"
+    _attr_native_unit_of_measurement = "alarms"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_name = "Active alarms"
+
+    def __init__(self, coordinator, entry_id, controller_name) -> None:
+        super().__init__(coordinator, entry_id, controller_name, "active_alarms")
+
+    @property
+    def native_value(self) -> int:
+        return len(self.coordinator.data.active_alarms)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        return {
+            "alarms": [
+                _alarm_dict(alarm) for alarm in self.coordinator.data.active_alarms
+            ]
+        }
+
+
+class AE200LastAlarmSensor(AE200ControllerEntity, SensorEntity):
+    """Most recent alarm in the controller's history."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:history"
+    _attr_name = "Last alarm"
+
+    def __init__(self, coordinator, entry_id, controller_name) -> None:
+        super().__init__(coordinator, entry_id, controller_name, "last_alarm")
+
+    @property
+    def native_value(self) -> str | None:
+        alarm = self.coordinator.data.last_alarm
+        if alarm is None:
+            return None
+        label = alarm.text or "Alarm"
+        return f"{alarm.code} {label} (address {alarm.address})"[:255]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object]:
+        alarm = self.coordinator.data.last_alarm
+        return _alarm_dict(alarm) if alarm is not None else {}

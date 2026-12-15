@@ -29,20 +29,13 @@ import voluptuous as vol
 
 from .const import (
     ATTR_AIR_DIRECTION,
-    ATTR_AUTO_MAX,
-    ATTR_AUTO_MIN,
     ATTR_CHECK_WATER,
-    ATTR_COOL_MAX,
-    ATTR_COOL_MIN,
     ATTR_DRIVE,
     ATTR_ENERGY_CONTROL,
     ATTR_ERROR_SIGN,
     ATTR_FAN_SPEED,
     ATTR_FILTER_SIGN,
-    ATTR_HEAT_MAX,
-    ATTR_HEAT_MIN,
     ATTR_HOLD,
-    ATTR_INLET_HUMIDITY,
     ATTR_INLET_TEMP,
     ATTR_MODE,
     ATTR_MODE_STATUS,
@@ -73,7 +66,14 @@ from .const import (
     RAW_MODE_HEAT,
 )
 from .entity import AE200GroupEntity
-from .models import as_float
+from .models import (
+    GroupCapabilities,
+    air_direction_options,
+    as_float,
+    fan_mode_options,
+    hvac_action_name,
+    hvac_mode_names,
+)
 from .protocol import values_match
 
 CONF_CONTROLLER_ID = "controller_id"
@@ -129,7 +129,7 @@ async def async_setup_entry(
             entities.append(
                 AE200ClimateEntity(
                     coordinator,
-                    entry.entry_id,
+                    coordinator.uid,
                     group,
                 )
             )
@@ -186,7 +186,6 @@ class AE200ClimateEntity(AE200GroupEntity, ClimateEntity):
 
     _attr_name = None
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
-    _attr_target_temperature_step = 0.5
     _attr_precision = 0.1
     _enable_turn_on_off_backwards_compatibility = False
 
@@ -204,6 +203,13 @@ class AE200ClimateEntity(AE200GroupEntity, ClimateEntity):
         )
 
     @property
+    def capabilities(self) -> GroupCapabilities:
+        data = self.coordinator.data
+        if data is None:
+            return GroupCapabilities()
+        return data.capabilities.get(self.group_id, GroupCapabilities())
+
+    @property
     def supported_features(self) -> ClimateEntityFeature:
         features = (
             ClimateEntityFeature.TARGET_TEMPERATURE
@@ -219,14 +225,13 @@ class AE200ClimateEntity(AE200GroupEntity, ClimateEntity):
         return features
 
     @property
-    def current_temperature(self) -> float | None:
-        return as_float(self.status.get(ATTR_INLET_TEMP))
+    def target_temperature_step(self) -> float:
+        # TempDetail ENABLE is taken to mean 0.5 degree steps (inferred).
+        return 1.0 if self.capabilities.half_degree is False else 0.5
 
     @property
-    def current_humidity(self) -> float | None:
-        humidity = as_float(self.status.get(ATTR_INLET_HUMIDITY))
-        # The supplied controller returns 0 when no humidity sensor exists.
-        return humidity if humidity is not None and humidity > 0 else None
+    def current_temperature(self) -> float | None:
+        return as_float(self.status.get(ATTR_INLET_TEMP))
 
     @property
     def target_temperature(self) -> float | None:
@@ -234,36 +239,20 @@ class AE200ClimateEntity(AE200GroupEntity, ClimateEntity):
 
     @property
     def min_temp(self) -> float:
-        raw_mode = self.status.get(ATTR_MODE, "").upper()
-        key = ATTR_AUTO_MIN
-        if raw_mode == RAW_MODE_HEAT:
-            key = ATTR_HEAT_MIN
-        elif raw_mode == RAW_MODE_COOL:
-            key = ATTR_COOL_MIN
-
-        reported = as_float(self.status.get(key))
-        return reported if reported is not None else float(
-            self.coordinator.entry.options.get(
-                CONF_MIN_TEMP,
-                DEFAULT_MIN_TEMP,
-            )
+        reported = self.capabilities.temp_range(self.status.get(ATTR_MODE, ""))
+        if reported is not None:
+            return reported[0]
+        return float(
+            self.coordinator.entry.options.get(CONF_MIN_TEMP, DEFAULT_MIN_TEMP)
         )
 
     @property
     def max_temp(self) -> float:
-        raw_mode = self.status.get(ATTR_MODE, "").upper()
-        key = ATTR_AUTO_MAX
-        if raw_mode == RAW_MODE_HEAT:
-            key = ATTR_HEAT_MAX
-        elif raw_mode == RAW_MODE_COOL:
-            key = ATTR_COOL_MAX
-
-        reported = as_float(self.status.get(key))
-        return reported if reported is not None else float(
-            self.coordinator.entry.options.get(
-                CONF_MAX_TEMP,
-                DEFAULT_MAX_TEMP,
-            )
+        reported = self.capabilities.temp_range(self.status.get(ATTR_MODE, ""))
+        if reported is not None:
+            return reported[1]
+        return float(
+            self.coordinator.entry.options.get(CONF_MAX_TEMP, DEFAULT_MAX_TEMP)
         )
 
     @property
@@ -275,50 +264,39 @@ class AE200ClimateEntity(AE200GroupEntity, ClimateEntity):
 
     @property
     def hvac_modes(self) -> list[HVACMode]:
-        modes = [
-            HVACMode.OFF,
-            HVACMode.HEAT,
-            HVACMode.COOL,
-            HVACMode.AUTO,
-        ]
-        raw_modes = (
-            set(self.coordinator.data.raw_modes)
-            if self.coordinator.data is not None
-            else set()
+        options = self.coordinator.entry.options
+        names = hvac_mode_names(
+            self.capabilities,
+            seen_raw_modes=frozenset(
+                self.coordinator.data.raw_modes
+                if self.coordinator.data is not None
+                else ()
+            ),
+            force_dry=bool(
+                options.get(CONF_ENABLE_DRY_MODE, DEFAULT_ENABLE_DRY_MODE)
+            ),
+            force_fan=bool(
+                options.get(
+                    CONF_ENABLE_FAN_ONLY_MODE, DEFAULT_ENABLE_FAN_ONLY_MODE
+                )
+            ),
         )
-        if (
-            RAW_MODE_DRY in raw_modes
-            or self.coordinator.entry.options.get(
-                CONF_ENABLE_DRY_MODE,
-                DEFAULT_ENABLE_DRY_MODE,
-            )
-        ):
-            modes.append(HVACMode.DRY)
-        if (
-            RAW_MODE_FAN in raw_modes
-            or self.coordinator.entry.options.get(
-                CONF_ENABLE_FAN_ONLY_MODE,
-                DEFAULT_ENABLE_FAN_ONLY_MODE,
-            )
-        ):
-            modes.append(HVACMode.FAN_ONLY)
-        return modes
+        return [HVACMode(name) for name in names]
 
     @property
-    def hvac_action(self) -> HVACAction:
-        if self.status.get(ATTR_DRIVE, "").upper() != "ON":
-            return HVACAction.OFF
+    def hvac_action(self) -> HVACAction | None:
+        name = hvac_action_name(
+            self.status.get(ATTR_DRIVE, ""),
+            self.status.get(ATTR_MODE, ""),
+            self._thermo_status,
+        )
+        return HVACAction(name) if name is not None else None
 
-        raw_mode = self.status.get(ATTR_MODE, "").upper()
-        if raw_mode in {RAW_MODE_HEAT, RAW_MODE_AUTO_HEAT}:
-            return HVACAction.HEATING
-        if raw_mode in {RAW_MODE_COOL, RAW_MODE_AUTO_COOL}:
-            return HVACAction.COOLING
-        if raw_mode == RAW_MODE_DRY:
-            return HVACAction.DRYING
-        if raw_mode == RAW_MODE_FAN:
-            return HVACAction.FAN
-        return HVACAction.IDLE
+    @property
+    def _thermo_status(self) -> str | None:
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.thermo_status(self.group_id)
 
     @property
     def fan_mode(self) -> str | None:
@@ -327,7 +305,7 @@ class AE200ClimateEntity(AE200GroupEntity, ClimateEntity):
 
     @property
     def fan_modes(self) -> list[str]:
-        return list(KNOWN_FAN_MODES)
+        return fan_mode_options(self.capabilities, self.fan_mode)
 
     @property
     def swing_mode(self) -> str | None:
@@ -336,11 +314,13 @@ class AE200ClimateEntity(AE200GroupEntity, ClimateEntity):
 
     @property
     def swing_modes(self) -> list[str]:
-        return list(KNOWN_AIR_DIRECTIONS)
+        return air_direction_options(self.capabilities, self.swing_mode)
 
     @property
     def extra_state_attributes(self) -> Mapping[str, Any]:
-        return {
+        data = self.coordinator.data
+        addresses = data.addresses_for_group(self.group_id) if data else ()
+        attributes: dict[str, Any] = {
             "controller_group_id": self.group_id,
             "raw_mode": self.status.get(ATTR_MODE),
             "mode_control_status": self.status.get(ATTR_MODE_STATUS),
@@ -351,9 +331,16 @@ class AE200ClimateEntity(AE200GroupEntity, ClimateEntity):
             "schedule": self.status.get(ATTR_SCHEDULE),
             "hold": self.status.get(ATTR_HOLD),
             "energy_control": self.status.get(ATTR_ENERGY_CONTROL),
-            "hvac_action_is_inferred": True,
+            "thermo_status": self._thermo_status,
+            "hvac_action_is_inferred": self._thermo_status is None,
             "data_stale": self.data_is_stale,
         }
+        if addresses:
+            attributes["indoor_address"] = addresses[0]
+            outdoor = data.ref_systems.get(addresses[0]) if data else None
+            if outdoor:
+                attributes["refrigerant_system_outdoor_address"] = outdoor
+        return attributes
 
     async def async_set_hvac_mode(
         self,
@@ -390,7 +377,7 @@ class AE200ClimateEntity(AE200GroupEntity, ClimateEntity):
             return
 
         value = float(temperature)
-        if value < self.min_temp or value > self.max_temp:
+        if not self.min_temp <= value <= self.max_temp:
             raise HomeAssistantError(
                 f"Temperature {value:g} °C is outside this group's "
                 f"{self.min_temp:g}–{self.max_temp:g} °C range"

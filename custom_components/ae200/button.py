@@ -24,7 +24,7 @@ async def async_setup_entry(
         [
             AE200RefreshButton(
                 coordinator,
-                entry.entry_id,
+                coordinator.uid,
                 entry.data.get(
                     CONF_NAME,
                     entry.title or DEFAULT_NAME,

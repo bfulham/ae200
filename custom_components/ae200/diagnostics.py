@@ -43,7 +43,31 @@ def _data_to_dict(data) -> dict[str, Any]:
             "using_stale_data": data.using_stale_data,
             "consecutive_poll_failures": data.consecutive_poll_failures,
             "last_poll_error": data.last_poll_error,
+            "listener_connected": data.listener_connected,
         },
+        "system_info": (
+            {
+                "model": data.system_info.model,
+                "version": data.system_info.version,
+                "interface_version": data.system_info.interface_version,
+                "name": data.system_info.name,
+            }
+            if data.system_info
+            else None
+        ),
+        "capabilities": {
+            group_id: dict(capabilities.attributes)
+            for group_id, capabilities in data.capabilities.items()
+        },
+        "units": {
+            address: {"model": unit.model, **dict(data.addresses.get(address, {}))}
+            for address, unit in data.units.items()
+        },
+        "ref_systems": dict(data.ref_systems),
+        "active_alarms": [dict(alarm.attributes) for alarm in data.active_alarms],
+        "last_alarm": (
+            dict(data.last_alarm.attributes) if data.last_alarm else None
+        ),
     }
 
 
@@ -89,11 +113,11 @@ async def async_get_device_diagnostics(
 
     coordinator = entry.runtime_data.coordinator
 
-    controller_identifier = (DOMAIN, entry.entry_id)
+    controller_identifier = (DOMAIN, coordinator.uid)
     if controller_identifier in device.identifiers:
         return await async_get_config_entry_diagnostics(hass, entry)
 
-    prefix = f"{entry.entry_id}_group_"
+    prefix = f"{coordinator.uid}_group_"
     group_id = None
     for domain, identifier in device.identifiers:
         if domain == DOMAIN and identifier.startswith(prefix):

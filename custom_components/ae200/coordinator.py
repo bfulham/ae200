@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 import logging
 import time
 from typing import Awaitable, Callable, Mapping, TypeVar
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
+    ALARM_HISTORY_POLL_SECONDS,
     ATTR_DRIVE,
     ATTR_MODE,
+    BC_ADDRESS_MODEL,
     CONF_FAILURE_GRACE,
     CONF_POLL_RETRIES,
     CONF_RETRY_DELAY,
@@ -31,12 +34,26 @@ from .const import (
     DEFAULT_VERIFY_WRITES,
     DEFAULT_WRITE_DELAY,
     DOMAIN,
+    INDOOR_ADDRESS_ATTRIBUTES,
+    INDOOR_ADDRESS_MODELS,
+    MAX_SCAN_ADDRESS,
+    OUTDOOR_ADDRESS_ATTRIBUTES,
+    OUTDOOR_ADDRESS_MODELS,
+    OUTDOOR_POLL_SECONDS,
+    SCAN_ADDRESS_ATTRIBUTES,
 )
-from .models import AE200Data
+from .models import AE200Data, GroupCapabilities
 from .protocol import (
+    AE200Alarm,
     AE200Client,
     AE200Error,
     AE200Group,
+    AE200Listener,
+    AE200Notify,
+    AE200SystemInfo,
+    AE200Unit,
+    build_status_request,
+    build_units,
     values_match,
 )
 
@@ -67,6 +84,23 @@ class AE200Coordinator(DataUpdateCoordinator[AE200Data]):
         self.consecutive_poll_failures = 0
         self.using_stale_data = False
 
+        # State that is not part of the group poll. Kept here (not only on
+        # AE200Data) so push frames and writes can rebuild data cheaply.
+        self.system_info: AE200SystemInfo | None = None
+        self.capabilities: dict[str, GroupCapabilities] = {}
+        self.units: dict[str, AE200Unit] = {}
+        self.addresses: dict[str, dict[str, str]] = {}
+        self.ref_systems: dict[str, str] = {}
+        self.active_alarms: tuple[AE200Alarm, ...] = ()
+        self.last_alarm: AE200Alarm | None = None
+        self.listener_connected = False
+        self._listener: AE200Listener | None = None
+        self._listener_task: asyncio.Task | None = None
+        self._listener_ever_connected = False
+        self._last_outdoor_poll = 0.0
+        self._last_history_poll = 0.0
+        self._static_loaded = False
+
         update_interval = int(
             entry.options.get(
                 CONF_UPDATE_INTERVAL,
@@ -81,6 +115,12 @@ class AE200Coordinator(DataUpdateCoordinator[AE200Data]):
             update_interval=timedelta(seconds=update_interval),
             always_update=False,
         )
+
+    @property
+    def uid(self) -> str:
+        """Stable prefix for unique IDs: the controller serial when known."""
+
+        return str(self.entry.data.get("serial") or self.entry.entry_id)
 
     @property
     def verify_writes(self) -> bool:
@@ -181,6 +221,7 @@ class AE200Coordinator(DataUpdateCoordinator[AE200Data]):
                     lambda: self.client.async_get_status(self.groups),
                     "status poll",
                 )
+                await self._async_poll_extras()
         except AE200Error as exc:
             return self._handle_poll_failure(exc)
 
@@ -222,15 +263,173 @@ class AE200Coordinator(DataUpdateCoordinator[AE200Data]):
                 result.errors,
             )
 
-        return AE200Data(
-            groups=dict(self.groups),
+        return self._build_data(
             statuses=statuses,
             protocol_errors=result.errors,
             stale_groups=frozenset(stale_groups),
-            using_stale_data=bool(stale_groups),
-            consecutive_poll_failures=0,
-            last_poll_error=None,
         )
+
+    def _build_data(
+        self,
+        *,
+        statuses: Mapping[str, Mapping[str, str]],
+        protocol_errors: tuple[Mapping[str, str], ...] = (),
+        stale_groups: frozenset[str] = frozenset(),
+        consecutive_poll_failures: int = 0,
+        last_poll_error: str | None = None,
+    ) -> AE200Data:
+        return AE200Data(
+            groups=dict(self.groups),
+            statuses=statuses,
+            protocol_errors=protocol_errors,
+            stale_groups=stale_groups,
+            using_stale_data=bool(stale_groups) or bool(consecutive_poll_failures),
+            consecutive_poll_failures=consecutive_poll_failures,
+            last_poll_error=last_poll_error,
+            addresses={a: dict(v) for a, v in self.addresses.items()},
+            capabilities=dict(self.capabilities),
+            units=dict(self.units),
+            ref_systems=dict(self.ref_systems),
+            system_info=self.system_info,
+            active_alarms=self.active_alarms,
+            last_alarm=self.last_alarm,
+            listener_connected=self.listener_connected,
+        )
+
+    async def _async_best_effort(
+        self,
+        operation: Callable[[], Awaitable[_T]],
+        description: str,
+    ) -> _T | None:
+        """Run optional enrichment; a failure must never fail the poll."""
+
+        try:
+            return await operation()
+        except asyncio.CancelledError:
+            raise
+        except AE200Error as exc:
+            _LOGGER.debug("AE-200 %s unavailable: %s", description, exc)
+            return None
+
+    async def _async_poll_extras(self) -> None:
+        """Poll per-address and alarm data. Caller holds the operation lock."""
+
+        # Indoor addresses must be queried on their own: mixing in outdoor,
+        # BC or the system controller makes ThermoStatus fail for the batch.
+        indoor = sorted(
+            (
+                address
+                for address, unit in self.units.items()
+                if unit.model in INDOOR_ADDRESS_MODELS
+            ),
+            key=int,
+        ) or sorted(self.groups, key=lambda value: (len(value), value))
+        if indoor:
+            records = await self._async_best_effort(
+                lambda: self.client.async_get_addresses(
+                    indoor, INDOOR_ADDRESS_ATTRIBUTES
+                ),
+                "indoor address poll",
+            )
+            for address, attributes in (records or {}).items():
+                self.addresses.setdefault(address, {}).update(attributes)
+
+        alarms = await self._async_best_effort(
+            self.client.async_get_active_alarms,
+            "active alarm poll",
+        )
+        if alarms is not None:
+            self.active_alarms = tuple(alarms)
+
+        now = time.monotonic()
+        if now - self._last_outdoor_poll >= OUTDOOR_POLL_SECONDS:
+            self._last_outdoor_poll = now
+            await self._async_poll_outdoor()
+        if now - self._last_history_poll >= ALARM_HISTORY_POLL_SECONDS:
+            self._last_history_poll = now
+            await self._async_poll_alarm_history()
+
+    async def _async_poll_outdoor(self) -> None:
+        """Outdoor units and BC controllers, one request per address."""
+
+        for address, unit in sorted(self.units.items(), key=lambda i: int(i[0])):
+            if unit.model in OUTDOOR_ADDRESS_MODELS:
+                attributes = OUTDOOR_ADDRESS_ATTRIBUTES
+            elif unit.model == BC_ADDRESS_MODEL:
+                attributes = ("ErrorSign",)
+            else:
+                continue
+            records = await self._async_best_effort(
+                lambda a=address, at=attributes: self.client.async_get_addresses(
+                    [a], at
+                ),
+                f"unit {address} poll",
+            )
+            for key, values in (records or {}).items():
+                self.addresses.setdefault(key, {}).update(values)
+
+    async def _async_poll_alarm_history(self) -> None:
+        records: list[AE200Alarm] = []
+        for level in (0, 2):
+            found = await self._async_best_effort(
+                lambda lv=level: self.client.async_get_alarm_history(lv),
+                f"alarm history level {level}",
+            )
+            records.extend(found or [])
+        if records:
+            self.last_alarm = max(records, key=lambda alarm: alarm.sort_key)
+
+    async def _async_refresh_static(self) -> None:
+        """Load identity, capabilities, bus layout and refrigerant systems.
+
+        Everything here is best effort; the integration works without it by
+        falling back to its previous defaults.
+        """
+
+        info = await self._async_best_effort(
+            self.client.async_get_system_data, "SystemData"
+        )
+        if info is not None:
+            self.system_info = info
+
+        if self.groups:
+            kinds = await self._async_best_effort(
+                lambda: self.client.async_get_group_kinds(self.groups),
+                "MnetGroupKind",
+            )
+            if kinds:
+                self.capabilities = {
+                    group_id: GroupCapabilities(attributes)
+                    for group_id, attributes in kinds.items()
+                }
+
+        scan = await self._async_best_effort(
+            lambda: self.client.async_get_addresses(
+                [str(n) for n in range(0, MAX_SCAN_ADDRESS + 1)],
+                SCAN_ADDRESS_ATTRIBUTES,
+            ),
+            "address scan",
+        )
+        if scan:
+            self.units = build_units(scan)
+            for address, attributes in scan.items():
+                if address in self.units:
+                    self.addresses.setdefault(address, {}).update(attributes)
+
+        ref_systems: dict[str, str] = {}
+        for address, unit in self.units.items():
+            if unit.model not in OUTDOOR_ADDRESS_MODELS:
+                continue
+            members = await self._async_best_effort(
+                lambda a=address: self.client.async_get_ref_system(a),
+                f"refrigerant system {address}",
+            )
+            for member in members or []:
+                if member != address:
+                    ref_systems[member] = address
+        if ref_systems or self.units:
+            self.ref_systems = ref_systems
+        self._static_loaded = True
 
     async def _async_refresh_groups_if_due(self) -> None:
         """Rediscover groups without letting a transient failure stop polling."""
@@ -267,6 +466,7 @@ class AE200Coordinator(DataUpdateCoordinator[AE200Data]):
 
         self.groups = dict(discovered)
         self._last_discovery = now
+        await self._async_refresh_static()
 
     def _handle_poll_failure(self, exc: AE200Error) -> AE200Data:
         """Keep the last good data during a short communication outage."""
@@ -297,15 +497,13 @@ class AE200Coordinator(DataUpdateCoordinator[AE200Data]):
                     exc,
                 )
 
-            return AE200Data(
-                groups=dict(self.data.groups),
+            return self._build_data(
                 statuses={
                     group_id: dict(status)
                     for group_id, status in self.data.statuses.items()
                 },
                 protocol_errors=self.data.protocol_errors,
                 stale_groups=frozenset(self.data.statuses),
-                using_stale_data=True,
                 consecutive_poll_failures=self.consecutive_poll_failures,
                 last_poll_error=str(exc),
             )
@@ -470,11 +668,6 @@ class AE200Coordinator(DataUpdateCoordinator[AE200Data]):
         )
         current_statuses[group_id] = dict(status)
 
-        current_groups = (
-            dict(self.data.groups)
-            if self.data is not None
-            else dict(self.groups)
-        )
         current_stale = (
             set(self.data.stale_groups)
             if self.data is not None
@@ -483,13 +676,88 @@ class AE200Coordinator(DataUpdateCoordinator[AE200Data]):
         current_stale.discard(group_id)
 
         self.async_set_updated_data(
-            AE200Data(
-                groups=current_groups,
+            self._build_data(
                 statuses=current_statuses,
                 protocol_errors=errors,
                 stale_groups=frozenset(current_stale),
-                using_stale_data=bool(current_stale),
-                consecutive_poll_failures=0,
-                last_poll_error=None,
             )
         )
+
+    # ------------------------------------------------------------------
+    # Push channel
+    # ------------------------------------------------------------------
+
+    def _keepalive_payload(self) -> str | None:
+        group_id = next(iter(self.groups), None)
+        if group_id is None:
+            return None
+        return build_status_request([group_id], (ATTR_DRIVE,))
+
+    def async_start_listener(self) -> None:
+        """Start the persistent push listener (idempotent)."""
+
+        if self._listener_task is not None and not self._listener_task.done():
+            return
+        self._listener = AE200Listener(
+            self.client,
+            self._handle_notify,
+            self._keepalive_payload,
+            self._handle_listener_state,
+        )
+        self._listener_task = self.entry.async_create_background_task(
+            self.hass,
+            self._listener.run(),
+            f"ae200 push listener {self.client.host}",
+        )
+
+    async def async_stop_listener(self) -> None:
+        task, self._listener_task = self._listener_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @callback
+    def _handle_listener_state(self, connected: bool) -> None:
+        was_connected_before = self._listener_ever_connected
+        self.listener_connected = connected
+        if connected:
+            self._listener_ever_connected = True
+        if self.data is not None:
+            self.data = replace(self.data, listener_connected=connected)
+            self.async_update_listeners()
+        if connected and was_connected_before:
+            # Pushes were missed while offline; resync from a full poll.
+            self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def _handle_notify(self, notify: AE200Notify) -> None:
+        """Merge pushed deltas into the current data.
+
+        Deliberately avoids async_set_updated_data: that reschedules the poll
+        timer, and pushes arrive every ~10 s, so the backstop poll would never
+        run.
+        """
+
+        if self.data is None:
+            return
+
+        statuses = {k: dict(v) for k, v in self.data.statuses.items()}
+        stale = set(self.data.stale_groups)
+        for group_id, values in notify.groups.items():
+            if group_id in self.groups:
+                statuses.setdefault(group_id, {}).update(values)
+                stale.discard(group_id)
+        for address, values in notify.addresses.items():
+            if address in self.addresses or address in self.units or (
+                not self.units and address in self.groups
+            ):
+                self.addresses.setdefault(address, {}).update(values)
+
+        self.data = self._build_data(
+            statuses=statuses,
+            protocol_errors=self.data.protocol_errors,
+            stale_groups=frozenset(stale),
+            consecutive_poll_failures=self.data.consecutive_poll_failures,
+            last_poll_error=self.data.last_poll_error,
+        )
+        self.async_update_listeners()

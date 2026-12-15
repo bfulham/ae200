@@ -7,7 +7,7 @@
   "config_flow": true,
   "documentation": "https://github.com/bfulham/ae200",
   "integration_type": "hub",
-  "iot_class": "local_polling",
+  "iot_class": "local_push",
   "issue_tracker": "https://github.com/bfulham/ae200/issues",
-  "version": "1.1.1"
+  "version": "1.2.0"
 }

@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.2.0
+
+Behaviour is based on the AE-200/EW-50 handoff notes (7.68 firmware probes and
+the 8.04 web UI). Not yet exercised against a live controller; items marked
+"inferred" are guesses to confirm on site.
+
+- **Push updates.** A persistent websocket per controller merges `notifyRequest`
+  deltas (group- and address-keyed) into state, sends a keepalive every 4
+  minutes (the controller drops idle sessions at about 10), and reconnects with
+  backoff. Pushes do not reset the poll timer, so the full poll still runs as a
+  backstop; its default interval is now 60 s. New **Push connection** diagnostic
+  binary sensor shows whether the channel is up.
+- **`hvac_action` from `ThermoStatus`.** Indoor addresses are polled separately
+  from everything else (mixing address types makes `ThermoStatus` fail for the
+  batch). Plain `AUTO` with the unit demanding reports no action, because the
+  direction is not reported.
+- **Per-unit capabilities from `MnetGroupKind`.** HVAC modes, fan speeds, vane
+  positions (including `MID0`–`MID2` and `AUTO`), temperature limits and step
+  now come from each unit. Dry and fan-only appear wherever the unit supports
+  them; the old dry/fan options only apply when a unit has no capability data.
+  Inferred: 3-stage fans are LOW/MID1/HIGH, 4-stage vanes are
+  HORIZONTAL/MID0/MID1/VERTICAL, `TempDetail` DISABLE means whole-degree steps,
+  and heat/auto limits use the overlap of temperature ranges 2 and 3.
+- **Controller identity.** Device model, firmware version and serial come from
+  `SystemData`. Unique IDs and device identifiers are now keyed by serial and
+  existing entities are migrated automatically. The config flow uses the serial
+  as the unique ID.
+- Fix the vane-prohibit attribute (`AirDirItem`). Stop requesting attributes
+  that are always blank on this site. The humidity, outdoor temperature and
+  occupancy entities are removed for the same reason. Optional binary sensors
+  are only created for attributes the controller reports.
+- **Faults.** New controller sensors for active alarms (with code text) and the
+  last alarm from history; error sensors and a defrost sensor per outdoor
+  unit / BC controller (own devices); the refrigerant system an indoor unit
+  belongs to is exposed as a climate attribute.
+- Filter service binary sensor is now disabled by default (183 of 200 units
+  report it ON). No filter reset button: the write is unconfirmed.
+- Manifest `iot_class` is now `local_push`.
+
 ## 1.1.1
 
 - Fix the existing config entry **Configure** form returning a 500 error.

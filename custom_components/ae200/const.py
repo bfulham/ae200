@@ -49,7 +49,7 @@ LISTENER_BACKOFF_MAX: Final = 120.0
 OUTDOOR_POLL_SECONDS: Final = 300
 ALARM_HISTORY_POLL_SECONDS: Final = 300
 
-# Address scan range. Nothing exists in addresses 101-200 on the target site.
+# Address scan range. Units are expected in addresses 0-100.
 MAX_SCAN_ADDRESS: Final = 100
 
 MIN_UPDATE_INTERVAL: Final = 5
@@ -81,7 +81,7 @@ ATTR_THERMO_STATUS: Final = "ThermoStatus"
 ATTR_DEFROST_STATUS: Final = "DefrostStatus"
 
 # Per-group attributes requested on every poll. All of these were accepted by
-# 7.68 firmware and carry real data on the target site. Deliberately excluded:
+# tested firmware and carry real data. Deliberately excluded:
 #  * names rejected with Unknown Attribute (0101): DriveStatus, SetTempStatus,
 #    AirDirectionStatus, AirDirectionItem (the vane prohibit flag is
 #    AirDirItem), FanSpeedStatus, ErrorCode, AISmartStart;
@@ -203,7 +203,7 @@ INDOOR_ADDRESS_MODELS: Final[frozenset[str]] = frozenset({"IC", "AIC"})
 OUTDOOR_ADDRESS_MODELS: Final[frozenset[str]] = frozenset({"OC", "OS"})
 BC_ADDRESS_MODEL: Final = "BC"
 
-# Text for alarm codes seen on this site (control/js/lang/en.js).
+# Text for common alarm codes (from the controller web UI language file).
 ALARM_CODE_TEXT: Final[dict[str, str]] = {
     "6607": "Communication error - No ACK return",
     "6831": "MA remote controller communication error (no reception)",

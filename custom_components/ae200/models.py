@@ -113,7 +113,7 @@ class GroupCapabilities:
     def temp_range(self, raw_mode: str) -> tuple[float, float] | None:
         """Setpoint limits for a raw mode.
 
-        Range 1 (19-30 on this site) is cool/dry. The mapping of ranges 2 and
+        Range 1 is cool/dry. The mapping of ranges 2 and
         3 to heat and auto is inferred, so heat and auto use their overlap,
         which is safe whichever way round they really are.
         """
@@ -284,7 +284,7 @@ class AE200Data:
         """Indoor addresses that belong to a group.
 
         Uses the Group attribute the controller reports per address. Without
-        one, falls back to group N = address N, which holds on this site.
+        one, falls back to group N = address N, which is the usual layout.
         """
 
         found = [

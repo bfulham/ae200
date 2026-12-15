@@ -55,7 +55,7 @@ def packet(command: str, body: str) -> str:
 
 
 class RequestTests(unittest.TestCase):
-    def test_status_attributes_follow_handoff(self):
+    def test_status_attributes_exclude_rejected_and_blank(self):
         attrs = set(const.STATUS_ATTRIBUTES)
         self.assertIn("AirDirItem", attrs)
         for rejected in ("AirDirectionItem", "AISmartStart", "DriveStatus"):
@@ -128,13 +128,13 @@ class ParseTests(unittest.TestCase):
         info = protocol.parse_system_data(
             packet(
                 "getResponse",
-                '<SystemData Version="7.68" Model="EW-50E" VersionIF="1.2" '
-                'Name="EW50 (1)" Number="11987-022" />',
+                '<SystemData Version="1.00" Model="AE-200E" VersionIF="1.2" '
+                'Name="Test" Number="SERIAL-002" />',
             )
         )
-        self.assertEqual(info.serial, "11987-022")
-        self.assertEqual(info.version, "7.68")
-        self.assertEqual(info.model, "EW-50E")
+        self.assertEqual(info.serial, "SERIAL-002")
+        self.assertEqual(info.version, "1.00")
+        self.assertEqual(info.model, "AE-200E")
 
     def test_system_data_missing(self):
         with self.assertRaises(protocol.AE200ProtocolError):
@@ -439,7 +439,7 @@ class FakeClient:
         )
 
     async def async_get_system_data(self):
-        return P().AE200SystemInfo("AE-200E", "7.68", None, "Test", "30B67-017")
+        return P().AE200SystemInfo("AE-200E", "1.00", None, "Test", "SERIAL-001")
 
     async def async_get_group_kinds(self, group_ids):
         return {"1": {"FanSpeedSW": "3STAGES", "AutoModeSW": "DISABLE"}}
@@ -489,7 +489,7 @@ class CoordinatorPollTests(unittest.IsolatedAsyncioTestCase):
 
         data = await coordinator._async_update_data()
 
-        self.assertEqual(data.system_info.serial, "30B67-017")
+        self.assertEqual(data.system_info.serial, "SERIAL-001")
         self.assertEqual(sorted(data.units), ["1", "51", "60"])
         self.assertEqual(data.thermo_status("1"), "ON")
         self.assertEqual(data.ref_systems, {"1": "51"})
@@ -499,8 +499,8 @@ class CoordinatorPollTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data.last_alarm.code, "2502")
         entry.entry_id = "entry-1"
         self.assertEqual(coordinator.uid, "entry-1")
-        entry.data = {"serial": "30B67-017"}
-        self.assertEqual(coordinator.uid, "30B67-017")
+        entry.data = {"serial": "SERIAL-001"}
+        self.assertEqual(coordinator.uid, "SERIAL-001")
         await coordinator.async_shutdown()
 
     async def test_extras_failure_does_not_fail_poll(self):
@@ -540,10 +540,10 @@ class EntitySmokeTests(unittest.IsolatedAsyncioTestCase):
         hass = HomeAssistant("/tmp")
         entry = mock.MagicMock()
         entry.options = {}
-        entry.data = {"serial": "30B67-017"}
+        entry.data = {"serial": "SERIAL-001"}
         coordinator = coordinator_module.AE200Coordinator(hass, entry, FakeClient())
         coordinator.data = await coordinator._async_update_data()
-        coordinator.client.host = "172.16.29.10"
+        coordinator.client.host = "192.0.2.10"
 
         climate = importlib.import_module("custom_components.ae200.climate")
         sensor = importlib.import_module("custom_components.ae200.sensor")
@@ -551,7 +551,7 @@ class EntitySmokeTests(unittest.IsolatedAsyncioTestCase):
 
         group = coordinator.data.groups["1"]
         entity = climate.AE200ClimateEntity(coordinator, coordinator.uid, group)
-        self.assertEqual(entity.unique_id, "30B67-017_group_1_climate")
+        self.assertEqual(entity.unique_id, "SERIAL-001_group_1_climate")
         self.assertEqual(entity.hvac_action.value, "cooling")
         self.assertEqual(entity.fan_modes, ["LOW", "MID1", "HIGH"])
         self.assertNotIn("auto", [m.value for m in entity.hvac_modes])
@@ -567,7 +567,7 @@ class EntitySmokeTests(unittest.IsolatedAsyncioTestCase):
         problem = binary.AE200UnitProblemSensor(coordinator, coordinator.uid, unit)
         self.assertIs(defrost.is_on, True)
         self.assertIs(problem.is_on, False)
-        self.assertEqual(defrost.unique_id, "30B67-017_unit_51_defrost")
+        self.assertEqual(defrost.unique_id, "SERIAL-001_unit_51_defrost")
 
         active = sensor.AE200ActiveAlarmSensor(coordinator, coordinator.uid, "T")
         last = sensor.AE200LastAlarmSensor(coordinator, coordinator.uid, "T")
@@ -575,8 +575,8 @@ class EntitySmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(active.extra_state_attributes["alarms"][0]["AlarmCode"], "6920")
         self.assertIn("2502", last.native_value)
         info = last.device_info
-        self.assertEqual(info["serial_number"], "30B67-017")
-        self.assertEqual(info["sw_version"], "7.68")
+        self.assertEqual(info["serial_number"], "SERIAL-001")
+        self.assertEqual(info["sw_version"], "1.00")
 
         listener = binary.AE200ListenerBinarySensor(coordinator, coordinator.uid, "T")
         self.assertIs(listener.is_on, False)

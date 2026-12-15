@@ -23,7 +23,9 @@ CONF_RETRY_DELAY: Final = "retry_delay"
 CONF_FAILURE_GRACE: Final = "failed_polls_before_unavailable"
 
 DEFAULT_NAME: Final = "AE-200"
-DEFAULT_UPDATE_INTERVAL: Final = 30
+# With the push listener running, polling is only a backstop. A quiet unit
+# sends nothing, so a quiet unit and a stalled link look the same.
+DEFAULT_UPDATE_INTERVAL: Final = 60
 DEFAULT_TIMEOUT: Final = 10
 DEFAULT_VERIFY_WRITES: Final = True
 DEFAULT_VERIFY_ATTEMPTS: Final = 3
@@ -37,6 +39,19 @@ DEFAULT_POLL_RETRIES: Final = 2
 DEFAULT_RETRY_DELAY: Final = 0.75
 DEFAULT_FAILURE_GRACE: Final = 3
 
+# Push channel (see protocol.AE200Listener). The controller drops idle
+# sessions after about 10 minutes, so keep the session busy well inside that.
+KEEPALIVE_SECONDS: Final = 240
+LISTENER_BACKOFF_MIN: Final = 5.0
+LISTENER_BACKOFF_MAX: Final = 120.0
+
+# Slower cadences for data that rarely changes, in seconds.
+OUTDOOR_POLL_SECONDS: Final = 300
+ALARM_HISTORY_POLL_SECONDS: Final = 300
+
+# Address scan range. Units are expected in addresses 0-100.
+MAX_SCAN_ADDRESS: Final = 100
+
 MIN_UPDATE_INTERVAL: Final = 5
 MAX_UPDATE_INTERVAL: Final = 300
 
@@ -49,7 +64,6 @@ ATTR_MODE: Final = "Mode"
 ATTR_MODE_STATUS: Final = "ModeStatus"
 ATTR_SET_TEMP: Final = "SetTemp"
 ATTR_INLET_TEMP: Final = "InletTemp"
-ATTR_INLET_HUMIDITY: Final = "InletHumidity"
 ATTR_AIR_DIRECTION: Final = "AirDirection"
 ATTR_FAN_SPEED: Final = "FanSpeed"
 ATTR_REMOTE_CONTROL: Final = "RemoCon"
@@ -60,26 +74,26 @@ ATTR_SCHEDULE: Final = "Schedule"
 ATTR_SCHEDULE_AVAILABLE: Final = "ScheduleAvail"
 ATTR_ERROR_SIGN: Final = "ErrorSign"
 ATTR_CHECK_WATER: Final = "CheckWater"
-ATTR_COOL_MIN: Final = "CoolMin"
-ATTR_COOL_MAX: Final = "CoolMax"
-ATTR_HEAT_MIN: Final = "HeatMin"
-ATTR_HEAT_MAX: Final = "HeatMax"
-ATTR_AUTO_MIN: Final = "AutoMin"
-ATTR_AUTO_MAX: Final = "AutoMax"
-ATTR_OCCUPANCY: Final = "Occupancy"
-ATTR_OUTDOOR_TEMP: Final = "OutdoorTemp"
+ATTR_AIR_DIR_ITEM: Final = "AirDirItem"
+ATTR_GROUP: Final = "Group"
+ATTR_MODEL: Final = "Model"
+ATTR_THERMO_STATUS: Final = "ThermoStatus"
+ATTR_DEFROST_STATUS: Final = "DefrostStatus"
 
-# These attributes were accepted by the supplied AE-200 dump. Deliberately
-# excluded: DriveStatus, SetTempStatus, AirDirectionStatus,
-# AirDirectionItem, FanSpeedStatus and ErrorCode. That controller returned
-# Unknown Attribute (0101) for those names.
+# Per-group attributes requested on every poll. All of these were accepted by
+# tested firmware and carry real data. Deliberately excluded:
+#  * names rejected with Unknown Attribute (0101): DriveStatus, SetTempStatus,
+#    AirDirectionStatus, AirDirectionItem (the vane prohibit flag is
+#    AirDirItem), FanSpeedStatus, ErrorCode, AISmartStart;
+#  * names that were always blank or default: OutdoorTemp, Occupancy,
+#    Brightness, RoomHumidity, InletHumidity, Cool/Heat/Auto min and max.
+#    Temperature limits come from MnetGroupKind instead.
 STATUS_ATTRIBUTES: Final[tuple[str, ...]] = (
     ATTR_DRIVE,
     ATTR_MODE,
     ATTR_MODE_STATUS,
     ATTR_SET_TEMP,
     ATTR_INLET_TEMP,
-    ATTR_INLET_HUMIDITY,
     ATTR_AIR_DIRECTION,
     ATTR_FAN_SPEED,
     ATTR_REMOTE_CONTROL,
@@ -87,6 +101,7 @@ STATUS_ATTRIBUTES: Final[tuple[str, ...]] = (
     "ModeItem",
     "SetTempItem",
     "FanSpeedItem",
+    ATTR_AIR_DIR_ITEM,
     ATTR_FILTER_SIGN,
     ATTR_HOLD,
     ATTR_ENERGY_CONTROL,
@@ -94,14 +109,53 @@ STATUS_ATTRIBUTES: Final[tuple[str, ...]] = (
     ATTR_SCHEDULE_AVAILABLE,
     ATTR_ERROR_SIGN,
     ATTR_CHECK_WATER,
-    ATTR_COOL_MIN,
-    ATTR_COOL_MAX,
-    ATTR_HEAT_MIN,
-    ATTR_HEAT_MAX,
-    ATTR_AUTO_MIN,
-    ATTR_AUTO_MAX,
-    ATTR_OCCUPANCY,
-    ATTR_OUTDOOR_TEMP,
+)
+
+# Per-address attributes for indoor units. Must be requested for indoor
+# addresses only: mixing in outdoor, BC or the system controller makes
+# ThermoStatus and others fail for the whole batch.
+INDOOR_ADDRESS_ATTRIBUTES: Final[tuple[str, ...]] = (
+    ATTR_GROUP,
+    ATTR_ERROR_SIGN,
+    ATTR_THERMO_STATUS,
+)
+
+# Safe for every address type; used to find out what is on the bus.
+SCAN_ADDRESS_ATTRIBUTES: Final[tuple[str, ...]] = (
+    ATTR_GROUP,
+    ATTR_MODEL,
+    ATTR_ERROR_SIGN,
+)
+
+# Queried one at a time, outdoor units only.
+OUTDOOR_ADDRESS_ATTRIBUTES: Final[tuple[str, ...]] = (
+    ATTR_ERROR_SIGN,
+    ATTR_DEFROST_STATUS,
+)
+
+# MnetGroupKind: what each group supports. Unknown names are dropped by the
+# controller, so a wrong guess costs a missing value, not a failed request.
+GROUP_KIND_ATTRIBUTES: Final[tuple[str, ...]] = (
+    "Model",
+    "SubModel",
+    "GroupType",
+    "IcKind",
+    "AutoModeSW",
+    "DryModeSW",
+    "FanModeSW",
+    "FanSpeedSW",
+    "FanAutoSW",
+    "AirStageSW",
+    "AirAutoSW",
+    "SwingSW",
+    "TempDetail",
+    "Deadband",
+    "TempRange1Low1",
+    "TempRange1High1",
+    "TempRange1Low2",
+    "TempRange1High2",
+    "TempRange1Low3",
+    "TempRange1High3",
 )
 
 WRITABLE_ATTRIBUTES: Final[frozenset[str]] = frozenset(
@@ -135,10 +189,28 @@ KNOWN_FAN_MODES: Final[tuple[str, ...]] = (
 )
 
 KNOWN_AIR_DIRECTIONS: Final[tuple[str, ...]] = (
+    "AUTO",
     "HORIZONTAL",
+    "MID0",
+    "MID1",
+    "MID2",
     "VERTICAL",
     "SWING",
 )
+
+# Address models reported by the controller.
+INDOOR_ADDRESS_MODELS: Final[frozenset[str]] = frozenset({"IC", "AIC"})
+OUTDOOR_ADDRESS_MODELS: Final[frozenset[str]] = frozenset({"OC", "OS"})
+BC_ADDRESS_MODEL: Final = "BC"
+
+# Text for common alarm codes (from the controller web UI language file).
+ALARM_CODE_TEXT: Final[dict[str, str]] = {
+    "6607": "Communication error - No ACK return",
+    "6831": "MA remote controller communication error (no reception)",
+    "6834": "MA remote controller communication error (no start bit)",
+    "6920": "Communication error - No response",
+    "2502": "Drain pump abnormality",
+}
 
 PLATFORMS: Final[tuple[str, ...]] = (
     "climate",

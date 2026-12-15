@@ -14,7 +14,32 @@ from .const import (
     MANUFACTURER,
 )
 from .coordinator import AE200Coordinator
-from .protocol import AE200Group
+from .protocol import AE200Group, AE200Unit
+
+UNIT_KIND_NAMES = {
+    "OC": "Outdoor unit",
+    "OS": "Outdoor sub unit",
+    "BC": "BC controller",
+}
+
+
+def controller_device_info(
+    coordinator: AE200Coordinator,
+    uid: str,
+    controller_name: str,
+) -> DeviceInfo:
+    """Device info for the controller, filled from SystemData when known."""
+
+    info = coordinator.system_info
+    return DeviceInfo(
+        identifiers={(DOMAIN, uid)},
+        name=controller_name,
+        manufacturer=MANUFACTURER,
+        model=(info.model if info and info.model else CONTROLLER_MODEL),
+        sw_version=info.version if info else None,
+        serial_number=info.serial if info else None,
+        configuration_url=f"http://{coordinator.client.host}",
+    )
 
 
 class AE200GroupEntity(CoordinatorEntity[AE200Coordinator]):
@@ -83,9 +108,40 @@ class AE200ControllerEntity(CoordinatorEntity[AE200Coordinator]):
     ) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{entry_id}_controller_{entity_key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry_id)},
-            name=controller_name,
-            manufacturer=MANUFACTURER,
-            model=CONTROLLER_MODEL,
+        self._attr_device_info = controller_device_info(
+            coordinator, entry_id, controller_name
         )
+
+
+class AE200UnitEntity(CoordinatorEntity[AE200Coordinator]):
+    """Base entity for an outdoor unit or BC controller (per M-NET address)."""
+
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: AE200Coordinator,
+        entry_id: str,
+        unit: AE200Unit,
+        entity_key: str,
+    ) -> None:
+        super().__init__(coordinator)
+        self.address = unit.address
+        self._attr_unique_id = f"{entry_id}_unit_{unit.address}_{entity_key}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, f"{entry_id}_unit_{unit.address}")},
+            name=f"{UNIT_KIND_NAMES.get(unit.model, unit.model)} {unit.address}",
+            manufacturer=MANUFACTURER,
+            model=unit.model,
+            via_device=(DOMAIN, entry_id),
+        )
+
+    @property
+    def values(self) -> Mapping[str, str]:
+        if self.coordinator.data is None:
+            return {}
+        return self.coordinator.data.addresses.get(self.address, {})
+
+    @property
+    def available(self) -> bool:
+        return super().available and bool(self.values)

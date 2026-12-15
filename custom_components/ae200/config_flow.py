@@ -59,8 +59,8 @@ async def _validate_host(
     hass: HomeAssistant,
     host: str,
     timeout: float,
-) -> tuple[str, int]:
-    """Connect, discover groups and verify a status request."""
+) -> tuple[str, int, str | None]:
+    """Connect, discover groups, verify a status request, read the serial."""
 
     clean = clean_host(host)
     client = AE200Client(
@@ -76,7 +76,14 @@ async def _validate_host(
 
     if not result.statuses:
         raise CannotConnect
-    return clean, len(groups)
+
+    serial: str | None = None
+    try:
+        serial = (await client.async_get_system_data()).serial
+    except AE200Error:
+        # Identity is a nicety; older firmware may not answer SystemData.
+        pass
+    return clean, len(groups), serial
 
 
 class AE200ConfigFlow(
@@ -96,7 +103,7 @@ class AE200ConfigFlow(
         errors: dict[str, str] = {}
         if user_input is not None:
             try:
-                host, group_count = await _validate_host(
+                host, group_count, serial = await _validate_host(
                     self.hass,
                     user_input[CONF_HOST],
                     DEFAULT_TIMEOUT,
@@ -107,6 +114,9 @@ class AE200ConfigFlow(
                 errors["base"] = "unknown"
             else:
                 self._async_abort_entries_match({CONF_HOST: host})
+                if serial:
+                    await self.async_set_unique_id(serial)
+                    self._abort_if_unique_id_configured()
                 name = user_input.get(CONF_NAME, DEFAULT_NAME).strip()
                 return self.async_create_entry(
                     title=name,
@@ -148,7 +158,7 @@ class AE200ConfigFlow(
 
         if user_input is not None:
             try:
-                host, _group_count = await _validate_host(
+                host, _group_count, _serial = await _validate_host(
                     self.hass,
                     user_input[CONF_HOST],
                     float(

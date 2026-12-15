@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.1
+
+- Fix the 1.2.0 serial migration, which never re-keyed entities (the registry
+  call was not awaited), leaving every entity duplicated. The migration now
+  runs on every start: where a duplicate already exists under the serial-based
+  ID it is removed, and the original keeps its entity ID, name and history.
+
 ## 1.2.0
 
 Not yet exercised against a live controller; items marked "inferred" are
